@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>DJ TimeTable Builder</title>
+  <title>DJタイムテーブル</title>
   <style>
     body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans JP", sans-serif; margin: 24px; }
     .grid { display: grid; grid-template-columns: repeat(6, minmax(140px, 1fr)); gap: 12px; align-items: end; }
@@ -18,16 +18,54 @@
     td input[type="text"], td input[type="number"] { padding: 8px; }
     .row-actions button { width: auto; padding: 8px 10px; margin-right: 6px; }
     .muted { opacity:.7; font-size: 12px; }
-    .summary { margin-top: 10px; }
+
+    /* summaryを大きく見やすく（画面用） */
+    .summary {
+      margin-top: 16px;
+      font-size: 20px;
+      font-weight: 600;
+      opacity: 1;
+    }
+
+    /* 印刷時に入力欄の代わりに表示する */
+    .print-only { display: none; }
+    .screen-only { display: inline; }
+
     @media (max-width: 1100px) { .grid { grid-template-columns: 1fr 1fr 1fr; } }
     @media (max-width: 700px) { .grid { grid-template-columns: 1fr 1fr; } }
+
+    /* ===== PDF(印刷) 用 ===== */
+    @media print {
+      body { margin: 0; }
+      .grid, .row-actions, button, .muted, #summary { display: none !important; }
+
+      /* イベント名（h1）とテーブルだけ */
+      h1 { margin: 0 0 10px 0 !important; }
+
+      /* 列の制御：イベント名, #, DJ, 分数, 開始, 終了のみ */
+      /* 列順: 1# 2DJ 3Guest 4Special 5分数 6Start 7End 8操作 */
+      th:nth-child(3), td:nth-child(3) { display: none !important; } /* Guest */
+      th:nth-child(4), td:nth-child(4) { display: none !important; } /* Special */
+      th:nth-child(8), td:nth-child(8) { display: none !important; } /* 操作 */
+
+      /* 入力を隠してテキスト表示にする */
+      input, select, textarea { display: none !important; }
+      .print-only { display: inline !important; }
+      .screen-only { display: none !important; }
+
+      table { margin-top: 0 !important; }
+    }
   </style>
 </head>
 <body>
-  <h1 style="margin:0 0 8px;">DJタイムテーブル</h1>
-  <div class="muted">開始時刻と基本時間で生成 → Guestだけ分数を別設定して一括反映可能</div>
+  <h1 style="margin:0 0 8px;" id="eventTitle">DJタイムテーブル</h1>
+  <div class="muted">開始時刻と基本時間で生成 → Guest/Special/B2Bの調整 → PDF出力</div>
 
   <div class="grid" style="margin-top:16px;">
+    <div>
+      <label>イベント名</label>
+      <input id="eventName" type="text" value="DJタイムテーブル" placeholder="イベント名" />
+    </div>
     <div>
       <label>イベント開始 (HH:MM)</label>
       <input id="startTime" type="text" value="22:00" inputmode="numeric" placeholder="HH:MM" />
@@ -48,6 +86,7 @@
       <label>B2B追加時間 (分)</label>
       <input id="b2bMin" type="number" min="0" step="1" value="15" />
     </div>
+
     <div>
       <label>B2B (最後に追加)</label>
       <input id="b2bEnabled" type="checkbox" />
@@ -76,9 +115,13 @@
       <label>&nbsp;</label>
       <button id="applyBaseBtn">基本時間を全員に適用</button>
     </div>
+    <div>
+      <label>&nbsp;</label>
+      <button id="exportPdfBtn">PDF出力</button>
+    </div>
   </div>
 
-  <div class="summary muted" id="summary"></div>
+  <div class="summary" id="summary"></div>
 
   <table>
     <thead>
@@ -88,8 +131,8 @@
         <th style="width:90px;">Guest</th>
         <th style="width:110px;">Special</th>
         <th style="width:120px;">分数</th>
-        <th style="width:160px;">Start</th>
-        <th style="width:160px;">End</th>
+        <th style="width:160px;">開始</th>
+        <th style="width:160px;">終了</th>
         <th style="width:220px;">操作</th>
       </tr>
     </thead>
@@ -101,11 +144,9 @@
   const el = (id) => document.getElementById(id);
 
   function normalizeHHMM(raw) {
-    // Accepts: "22:00", "2200", "22 00", "22-00" etc.
     const s = String(raw || "").trim();
     if (!s) return null;
 
-    // If already contains a colon, parse loosely
     if (s.includes(":")) {
       const parts = s.split(":");
       if (parts.length < 2) return null;
@@ -116,7 +157,6 @@
       return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
     }
 
-    // Otherwise, treat as digits only (e.g. 930 -> 09:30, 2200 -> 22:00)
     const digits = s.replace(/\D/g, "");
     if (digits.length === 3) {
       const h = Number(digits.slice(0, 1));
@@ -130,14 +170,11 @@
       if (h < 0 || h > 23 || m < 0 || m > 59) return null;
       return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
     }
-
     return null;
   }
 
   function getStartHHMM() {
-    const raw = el("startTime").value;
-    const norm = normalizeHHMM(raw);
-    return norm;
+    return normalizeHHMM(el("startTime").value);
   }
 
   // state: [{name, minutes, isGuest, isSpecialGuest}]
@@ -149,17 +186,25 @@
     return h * 60 + m;
   }
 
+  // (+1) を出さない（0:00を超えても HH:MM のみ）
   function formatMinutes(total) {
-    const day = Math.floor(total / 1440);
     const inDay = ((total % 1440) + 1440) % 1440;
     const h = Math.floor(inDay / 60);
     const m = inDay % 60;
     const hh = String(h).padStart(2, "0");
     const mm = String(m).padStart(2, "0");
-    return day > 0 ? `(+${day}) ${hh}:${mm}` : `${hh}:${mm}`;
+    return `${hh}:${mm}`;
+  }
+
+  function syncEventTitle() {
+    const name = String(el("eventName").value || "").trim() || "DJタイムテーブル";
+    el("eventTitle").textContent = name;
+    document.title = name;
   }
 
   function recomputeAndRender() {
+    syncEventTitle();
+
     const startHHMM = getStartHHMM() || "00:00";
     const b2bExtra = Number(el("b2bMin").value || 0);
     const start0 = timeToMinutes(startHHMM);
@@ -173,7 +218,6 @@
       return { ...s, start, end, computedMinutes: dur };
     });
 
-    // Append one final B2B slot if enabled
     if (b2bEnabled && computed.length) {
       const start = cur;
       const dur = b2bExtra;
@@ -197,20 +241,34 @@
     computed.forEach((s, idx) => {
       const tr = document.createElement("tr");
 
+      // #
       const tdIdx = document.createElement("td");
       tdIdx.textContent = String(idx + 1);
       tr.appendChild(tdIdx);
 
+      // DJ
       const tdName = document.createElement("td");
       const nameInput = document.createElement("input");
       nameInput.type = "text";
       nameInput.value = s.name;
-      nameInput.addEventListener("input", (e) => {
-        slots[idx].name = e.target.value;
-      });
-      tr.appendChild(tdName);
-      tdName.appendChild(nameInput);
 
+      const namePrint = document.createElement("span");
+      namePrint.className = "print-only";
+      namePrint.textContent = s.name;
+
+      nameInput.addEventListener("input", (e) => {
+        if (s._isB2BFinal) return;
+        slots[idx].name = e.target.value;
+        namePrint.textContent = e.target.value;
+      });
+
+      if (s._isB2BFinal) nameInput.disabled = true;
+
+      tdName.appendChild(nameInput);
+      tdName.appendChild(namePrint);
+      tr.appendChild(tdName);
+
+      // Guest
       const tdGuest = document.createElement("td");
       const guestChk = document.createElement("input");
       guestChk.type = "checkbox";
@@ -219,6 +277,7 @@
       tdGuest.appendChild(guestChk);
       tr.appendChild(tdGuest);
 
+      // Special
       const tdSpecial = document.createElement("td");
       const specialChk = document.createElement("input");
       specialChk.type = "checkbox";
@@ -227,7 +286,6 @@
       specialChk.addEventListener("change", (e) => {
         if (s._isB2BFinal) return;
         slots[idx].isSpecialGuest = e.target.checked;
-        // If Special is checked, uncheck normal Guest to avoid ambiguity
         if (e.target.checked) slots[idx].isGuest = false;
         recomputeAndRender();
       });
@@ -240,28 +298,41 @@
         if (e.target.checked) slots[idx].isSpecialGuest = false;
       });
 
+      // minutes
       const tdMin = document.createElement("td");
       const minInput = document.createElement("input");
       minInput.type = "number";
       minInput.min = "1";
       minInput.step = "1";
       minInput.value = s.minutes;
+
+      const minPrint = document.createElement("span");
+      minPrint.className = "print-only";
+      minPrint.textContent = String(s.minutes);
+
       if (s._isB2BFinal) minInput.disabled = true;
       minInput.addEventListener("input", (e) => {
+        if (s._isB2BFinal) return;
         slots[idx].minutes = Number(e.target.value || 0);
+        minPrint.textContent = String(e.target.value || 0);
         recomputeAndRender();
       });
+
       tdMin.appendChild(minInput);
+      tdMin.appendChild(minPrint);
       tr.appendChild(tdMin);
 
+      // Start
       const tdStart = document.createElement("td");
       tdStart.textContent = formatMinutes(s.start);
       tr.appendChild(tdStart);
 
+      // End
       const tdEnd = document.createElement("td");
       tdEnd.textContent = formatMinutes(s.end);
       tr.appendChild(tdEnd);
 
+      // actions
       const tdAct = document.createElement("td");
       tdAct.className = "row-actions";
 
@@ -299,9 +370,10 @@
 
     const endTime = computed.length ? computed[computed.length - 1].end : start0;
     const total = computed.length ? (computed[computed.length - 1].end - computed[0].start) : 0;
+
     el("summary").textContent =
       computed.length
-        ? `合計 ${computed.length}枠 / 終了 ${formatMinutes(endTime)} / 演奏合計 ${total}分（転換除く）`
+        ? `開始 ${formatMinutes(computed[0].start)} / 終了 ${formatMinutes(endTime)} / イベント時間 ${total}分`
         : `DJ人数を入力して「リスト生成 / 更新」を押してください`;
   }
 
@@ -330,17 +402,13 @@
 
   function applyGuestMinutes() {
     const guestMin = Number(el("guestMin").value || 0);
-    slots.forEach(s => {
-      if (s.isGuest) s.minutes = guestMin;
-    });
+    slots.forEach(s => { if (s.isGuest) s.minutes = guestMin; });
     recomputeAndRender();
   }
 
   function applySpecialGuestMinutes() {
     const specialMin = Number(el("specialGuestMin").value || 0);
-    slots.forEach(s => {
-      if (s.isSpecialGuest) s.minutes = specialMin;
-    });
+    slots.forEach(s => { if (s.isSpecialGuest) s.minutes = specialMin; });
     recomputeAndRender();
   }
 
@@ -355,39 +423,40 @@
     recomputeAndRender();
   }
 
+  // ===== listeners =====
   el("generateBtn").addEventListener("click", generateFromCount);
   el("applyGuestBtn").addEventListener("click", applyGuestMinutes);
   el("applySpecialGuestBtn").addEventListener("click", applySpecialGuestMinutes);
   el("applyB2BBtn").addEventListener("click", applyB2BMinutes);
-  el("b2bMin").addEventListener("input", () => {
-    recomputeAndRender();
-  });
+  el("b2bMin").addEventListener("input", () => recomputeAndRender());
   el("applyBaseBtn").addEventListener("click", applyBaseMinutes);
 
-  el("djCount").addEventListener("input", () => {
-    // Regenerate rows when count changes
-    generateFromCount();
-  });
+  el("djCount").addEventListener("input", () => generateFromCount());
 
   el("b2bEnabled").addEventListener("change", (e) => {
     b2bEnabled = e.target.checked;
     recomputeAndRender();
   });
 
-  // Start time: behave like other editable fields
-  el("startTime").addEventListener("input", () => {
-    // Recompute on each edit, but only if the value is currently valid
-    if (getStartHHMM() !== null) recomputeAndRender();
+  // イベント名：即反映
+  el("eventName").addEventListener("input", () => {
+    syncEventTitle();
+  });
+  el("eventName").addEventListener("blur", () => {
+    syncEventTitle();
   });
 
+  // Start time: behave like other editable fields
+  el("startTime").addEventListener("input", () => {
+    if (getStartHHMM() !== null) recomputeAndRender();
+  });
   el("startTime").addEventListener("blur", () => {
     const norm = getStartHHMM();
     if (norm !== null) {
-      el("startTime").value = norm; // normalize formatting on blur
+      el("startTime").value = norm;
       recomputeAndRender();
     }
   });
-
   el("startTime").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       const norm = getStartHHMM();
@@ -398,8 +467,18 @@
     }
   });
 
+  // PDF export (print-to-PDF)
+  el("exportPdfBtn").addEventListener("click", () => {
+    syncEventTitle();
+    const norm = getStartHHMM();
+    if (norm !== null) el("startTime").value = norm;
+    recomputeAndRender();
+    window.print();
+  });
+
   // 初期表示
   b2bEnabled = el("b2bEnabled").checked;
+  syncEventTitle();
   generateFromCount();
 })();
 </script>
